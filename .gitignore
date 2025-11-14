@@ -1,0 +1,31 @@
+# 依赖
+node_modules/
+package-lock.json
+yarn.lock
+
+# 构建输出
+dist/
+build/
+
+# 环境变量
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 临时文件
+*.log
+*.tmp
+
+# Chrome Extension 打包文件
+*.crx
+*.pem
+

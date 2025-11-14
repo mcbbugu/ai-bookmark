@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI 书签搜索</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>AI 书签搜索</h1>
+      <div style="display: flex; gap: 8px; align-items: center;">
+        <button id="langBtn" class="lang-btn" title="Toggle language">EN</button>
+        <button id="settingsBtn" class="settings-btn hidden" title="设置">设置</button>
+      </div>
+    </div>
+    
+    <div class="tabs">
+      <button id="bookmarkTab" class="tab-btn active" data-tab="bookmarks">Bookmarks</button>
+      <button id="historyTab" class="tab-btn" data-tab="history">History</button>
+    </div>
+    
+    <div class="search-section">
+      <div class="input-wrapper">
+        <input 
+          type="text" 
+          id="searchInput" 
+          placeholder="搜索书签..."
+          autocomplete="off"
+        />
+        <button id="searchBtn" class="search-btn">Search</button>
+      </div>
+    </div>
+
+    <div id="loading" class="loading hidden">
+      <div class="spinner"></div>
+      <span>AI is searching</span>
+    </div>
+
+    <div id="results" class="results"></div>
+
+    <div id="error" class="error hidden"></div>
+
+    <div class="settings-panel hidden" id="settingsPanel">
+      <h3>设置</h3>
+      <div class="setting-item">
+        <label for="apiKey">API Key</label>
+        <input type="password" id="apiKey" placeholder="留空则使用默认 API Key" />
+        <p class="setting-desc">自定义 API Key，留空则使用插件默认的</p>
+      </div>
+      <button id="saveSettings" class="save-btn">Save</button>
+    </div>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
+

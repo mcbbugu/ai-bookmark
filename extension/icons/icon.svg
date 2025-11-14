@@ -1,0 +1,13 @@
+<svg width="128" height="128" viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
+  <!-- 背景 -->
+  <rect width="128" height="128" rx="20" fill="#667eea"/>
+  
+  <!-- 书签图标 -->
+  <path d="M32 24 L32 96 L64 80 L96 96 L96 24 Z" fill="white" opacity="0.9"/>
+  
+  <!-- AI 星星装饰 -->
+  <circle cx="80" cy="40" r="4" fill="#ffd700"/>
+  <circle cx="48" cy="50" r="3" fill="#ffd700"/>
+  <circle cx="70" cy="60" r="2.5" fill="#ffd700"/>
+</svg>
+

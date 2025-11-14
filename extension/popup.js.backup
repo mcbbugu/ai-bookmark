@@ -1,0 +1,1536 @@
+// 内置 API Key（默认值）
+const DEFAULT_API_KEY = 'sk-jzbvwvqsvmyzstukbrlqiwbuwfjwjvgxwmbrjegthzzsabka';
+
+// 弹窗主逻辑
+
+let bookmarks = [];
+let settings = {
+  apiKey: '' // 用户自定义的 API Key，为空则使用默认值
+};
+
+// 实时搜索防抖定时器
+let realtimeSearchTimer = null;
+
+// 书签摘要缓存
+let bookmarkSummaries = {};
+
+// 书签使用统计
+let bookmarkUsageStats = {};
+
+// 当前搜索模式：'bookmarks' 或 'history'
+let currentSearchMode = 'bookmarks';
+
+// 浏览器历史记录
+let historyItems = [];
+
+// DOM 元素
+const searchInput = document.getElementById('searchInput');
+const searchBtn = document.getElementById('searchBtn');
+const resultsDiv = document.getElementById('results');
+const loadingDiv = document.getElementById('loading');
+const errorDiv = document.getElementById('error');
+const settingsBtn = document.getElementById('settingsBtn');
+const settingsPanel = document.getElementById('settingsPanel');
+const apiKeyInput = document.getElementById('apiKey');
+const saveSettingsBtn = document.getElementById('saveSettings');
+const bookmarkTab = document.getElementById('bookmarkTab');
+const historyTab = document.getElementById('historyTab');
+
+// 初始化
+async function init() {
+  console.log('初始化插件...');
+  
+  // 检查 DOM 元素是否存在
+  if (!searchInput || !searchBtn || !bookmarkTab || !historyTab) {
+    console.error('DOM 元素未找到，等待 DOM 加载...');
+    setTimeout(init, 100);
+    return;
+  }
+  
+  try {
+    await loadSettings();
+    await loadBookmarks();
+    await loadBookmarkSummaries();
+    await loadBookmarkUsageStats();
+    setupEventListeners();
+    console.log('插件初始化完成');
+  } catch (error) {
+    console.error('初始化失败:', error);
+    showError(`初始化失败: ${error.message}`);
+  }
+}
+
+// 加载设置
+async function loadSettings() {
+  const stored = await chrome.storage.sync.get(['apiKey']);
+  settings.apiKey = stored.apiKey || '';
+  
+  // 更新输入框显示（不显示实际值，只显示占位符提示）
+  if (apiKeyInput) {
+    if (settings.apiKey) {
+      apiKeyInput.placeholder = '已设置自定义 API Key';
+    } else {
+      apiKeyInput.placeholder = '留空则使用默认 API Key';
+    }
+  }
+  
+  console.log('设置加载完成:', { hasCustomApiKey: !!settings.apiKey });
+}
+
+// 保存设置
+async function saveSettings() {
+  settings.apiKey = apiKeyInput.value.trim();
+  
+  await chrome.storage.sync.set({
+    apiKey: settings.apiKey
+  });
+  
+  // 更新占位符
+  if (settings.apiKey) {
+    apiKeyInput.placeholder = '已设置自定义 API Key';
+    apiKeyInput.value = ''; // 清空输入框，不显示实际值
+  } else {
+    apiKeyInput.placeholder = '留空则使用默认 API Key';
+  }
+  
+  alert('设置已保存');
+  settingsPanel.classList.add('hidden');
+}
+
+// 获取当前使用的 API Key
+function getApiKey() {
+  const apiKey = settings.apiKey || DEFAULT_API_KEY;
+  console.log('获取 API Key:', { hasCustom: !!settings.apiKey, usingDefault: !settings.apiKey });
+  return apiKey;
+}
+
+// 加载书签摘要
+async function loadBookmarkSummaries() {
+  try {
+    const stored = await chrome.storage.local.get(['bookmarkSummaries']);
+    bookmarkSummaries = stored.bookmarkSummaries || {};
+    console.log(`已加载 ${Object.keys(bookmarkSummaries).length} 个书签摘要`);
+  } catch (error) {
+    console.error('加载书签摘要失败:', error);
+    bookmarkSummaries = {};
+  }
+}
+
+// 保存书签摘要
+async function saveBookmarkSummaries() {
+  try {
+    await chrome.storage.local.set({ bookmarkSummaries });
+  } catch (error) {
+    console.error('保存书签摘要失败:', error);
+  }
+}
+
+// 生成书签摘要（AI）
+async function generateBookmarkSummary(bookmark) {
+  const url = bookmark.url;
+  
+  // 如果已有缓存，直接返回
+  if (bookmarkSummaries[url]) {
+    return bookmarkSummaries[url];
+  }
+  
+  try {
+    const prompt = `请为以下书签生成一个简短的中文摘要（1-2句话），描述这个网站的主要内容和用途：
+
+标题：${bookmark.title}
+URL：${bookmark.url}
+
+请只返回摘要内容，不要包含其他说明文字。`;
+
+    const apiUrl = 'https://api.siliconflow.cn/v1/chat/completions';
+    
+    const response = await fetch(apiUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${getApiKey()}`
+      },
+      body: JSON.stringify({
+        model: 'Qwen/Qwen2.5-7B-Instruct',
+        messages: [
+          {
+            role: 'user',
+            content: prompt
+          }
+        ],
+        temperature: 0.7,
+        max_tokens: 100
+      })
+    });
+    
+    if (!response.ok) {
+      throw new Error('生成摘要失败');
+    }
+    
+    const data = await response.json();
+    const summary = data.choices?.[0]?.message?.content || 
+                    data.result?.choices?.[0]?.message?.content || 
+                    data.content || '';
+    
+    // 清理摘要文本（移除可能的引号等）
+    const cleanSummary = summary.trim().replace(/^["']|["']$/g, '');
+    
+    // 缓存摘要
+    bookmarkSummaries[url] = cleanSummary;
+    await saveBookmarkSummaries();
+    
+    return cleanSummary;
+  } catch (error) {
+    console.error('生成书签摘要失败:', error);
+    return null;
+  }
+}
+
+// 批量生成书签摘要（后台异步）
+async function generateSummariesForResults(results) {
+  // 只为前5个结果生成摘要，避免API调用过多
+  const topResults = results.slice(0, 5);
+  
+  topResults.forEach(async (result) => {
+    const bookmark = bookmarks.find(b => b.url === result.url);
+    if (bookmark && !bookmarkSummaries[result.url]) {
+      // 异步生成，不阻塞UI
+      setTimeout(async () => {
+        const summary = await generateBookmarkSummary(bookmark);
+        if (summary) {
+          // 更新显示
+          updateBookmarkSummary(result.url, summary);
+        }
+      }, 100);
+    }
+  });
+}
+
+// 更新书签摘要显示
+function updateBookmarkSummary(url, summary) {
+  // 转义URL用于选择器
+  const escapedUrl = url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const bookmarkItem = document.querySelector(`.bookmark-item[data-url="${escapedUrl}"]`);
+  if (bookmarkItem) {
+    const bookmarkInfo = bookmarkItem.querySelector('.bookmark-info');
+    if (bookmarkInfo && !bookmarkInfo.querySelector('.bookmark-summary')) {
+      const summaryDiv = document.createElement('div');
+      summaryDiv.className = 'bookmark-summary';
+      summaryDiv.textContent = summary;
+      bookmarkInfo.appendChild(summaryDiv);
+    }
+  }
+}
+
+// 加载书签使用统计
+async function loadBookmarkUsageStats() {
+  try {
+    const stored = await chrome.storage.local.get(['bookmarkUsageStats']);
+    bookmarkUsageStats = stored.bookmarkUsageStats || {};
+    console.log(`已加载 ${Object.keys(bookmarkUsageStats).length} 个书签使用统计`);
+  } catch (error) {
+    console.error('加载书签使用统计失败:', error);
+    bookmarkUsageStats = {};
+  }
+}
+
+// 保存书签使用统计
+async function saveBookmarkUsageStats() {
+  try {
+    await chrome.storage.local.set({ bookmarkUsageStats });
+  } catch (error) {
+    console.error('保存书签使用统计失败:', error);
+  }
+}
+
+// 记录书签访问
+function recordBookmarkAccess(url) {
+  const now = Date.now();
+  
+  if (!bookmarkUsageStats[url]) {
+    bookmarkUsageStats[url] = {
+      firstAccess: now,
+      lastAccess: now,
+      accessCount: 0,
+      accessTimes: []
+    };
+  }
+  
+  bookmarkUsageStats[url].lastAccess = now;
+  bookmarkUsageStats[url].accessCount = (bookmarkUsageStats[url].accessCount || 0) + 1;
+  bookmarkUsageStats[url].accessTimes.push(now);
+  
+  // 只保留最近30天的访问记录
+  const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+  bookmarkUsageStats[url].accessTimes = bookmarkUsageStats[url].accessTimes.filter(
+    time => time > thirtyDaysAgo
+  );
+  
+  saveBookmarkUsageStats();
+}
+
+// 获取书签使用频率信息
+function getBookmarkUsageInfo(url) {
+  const stats = bookmarkUsageStats[url];
+  if (!stats) {
+    return {
+      isZombie: true,
+      lastAccessText: '从未访问',
+      accessCount: 0,
+      frequency: 'never'
+    };
+  }
+  
+  const now = Date.now();
+  const lastAccess = stats.lastAccess;
+  const daysSinceLastAccess = Math.floor((now - lastAccess) / (24 * 60 * 60 * 1000));
+  const accessCount = stats.accessCount || 0;
+  
+  let lastAccessText = '';
+  let frequency = 'low';
+  
+  if (daysSinceLastAccess === 0) {
+    lastAccessText = '今天访问';
+    frequency = 'high';
+  } else if (daysSinceLastAccess === 1) {
+    lastAccessText = '昨天访问';
+    frequency = 'high';
+  } else if (daysSinceLastAccess < 7) {
+    lastAccessText = `${daysSinceLastAccess}天前访问`;
+    frequency = 'medium';
+  } else if (daysSinceLastAccess < 30) {
+    lastAccessText = `${daysSinceLastAccess}天前访问`;
+    frequency = 'low';
+  } else {
+    lastAccessText = `${Math.floor(daysSinceLastAccess / 30)}个月前访问`;
+    frequency = 'never';
+  }
+  
+  return {
+    isZombie: daysSinceLastAccess > 90 || accessCount === 0,
+    lastAccessText,
+    accessCount,
+    frequency,
+    daysSinceLastAccess
+  };
+}
+
+// 加载书签
+async function loadBookmarks() {
+  try {
+    const response = await chrome.runtime.sendMessage({ action: 'getBookmarks' });
+    if (response && response.success) {
+      bookmarks = response.bookmarks;
+      console.log(`已加载 ${bookmarks.length} 个书签`);
+    }
+  } catch (error) {
+    console.error('加载书签失败:', error);
+    showError('加载书签失败，请刷新重试');
+  }
+}
+
+// 加载浏览器历史记录
+async function loadHistory() {
+  try {
+    // 获取最近1000条历史记录（最多）
+    const items = await chrome.history.search({
+      text: '',
+      maxResults: 1000,
+      startTime: Date.now() - 90 * 24 * 60 * 60 * 1000 // 最近90天
+    });
+    
+    historyItems = items.map(item => ({
+      title: item.title || item.url,
+      url: item.url,
+      visitCount: item.visitCount || 0,
+      lastVisitTime: item.lastVisitTime || 0
+    }));
+    
+    console.log(`已加载 ${historyItems.length} 条历史记录`);
+  } catch (error) {
+    console.error('加载历史记录失败:', error);
+    showError('加载历史记录失败，请刷新重试');
+    historyItems = [];
+  }
+}
+
+// 设置事件监听
+function setupEventListeners() {
+  console.log('设置事件监听器...');
+  
+  if (!searchBtn) {
+    console.error('searchBtn 未找到');
+    return;
+  }
+  
+  // 搜索按钮点击
+  searchBtn.addEventListener('click', () => {
+    console.log('搜索按钮被点击');
+    handleSearch();
+  });
+  
+  // Enter 键搜索
+  searchInput.addEventListener('keypress', (e) => {
+    if (e.key === 'Enter') {
+      console.log('Enter 键被按下');
+      handleSearch();
+    }
+  });
+  
+  // 实时搜索联想（输入时）
+  searchInput.addEventListener('input', (e) => {
+    const query = e.target.value.trim();
+    
+    // 清除之前的定时器
+    if (realtimeSearchTimer) {
+      clearTimeout(realtimeSearchTimer);
+    }
+    
+    // 如果输入为空，清空结果
+    if (!query) {
+      resultsDiv.innerHTML = '';
+      hideError();
+      return;
+    }
+    
+    // 防抖：300ms 后执行实时搜索
+    realtimeSearchTimer = setTimeout(() => {
+      handleRealtimeSearch(query);
+    }, 300);
+  });
+  
+  // Tab切换
+  if (bookmarkTab) {
+    bookmarkTab.addEventListener('click', () => {
+      switchTab('bookmarks');
+    });
+  }
+  
+  if (historyTab) {
+    historyTab.addEventListener('click', () => {
+      switchTab('history');
+    });
+  }
+  
+  settingsBtn.addEventListener('click', () => {
+    settingsPanel.classList.toggle('hidden');
+  });
+  
+  saveSettingsBtn.addEventListener('click', saveSettings);
+  
+  console.log('事件监听器设置完成');
+}
+
+// 切换Tab
+async function switchTab(mode) {
+  console.log('切换Tab:', mode);
+  currentSearchMode = mode;
+  
+  // 更新Tab样式
+  if (bookmarkTab && historyTab) {
+    if (mode === 'bookmarks') {
+      bookmarkTab.classList.add('active');
+      historyTab.classList.remove('active');
+      searchInput.placeholder = '用自然语言描述你要找的网站，例如：找 React 相关的文档...';
+    } else {
+      historyTab.classList.add('active');
+      bookmarkTab.classList.remove('active');
+      searchInput.placeholder = '用自然语言描述你要找的历史记录，例如：找昨天访问的 React 网站...';
+    }
+  }
+  
+  // 清空搜索结果和错误
+  resultsDiv.innerHTML = '';
+  searchInput.value = '';
+  hideError();
+  
+  // 加载对应的数据
+  if (mode === 'history' && historyItems.length === 0) {
+    console.log('加载历史记录...');
+    await loadHistory();
+  }
+  
+  console.log('Tab切换完成:', mode);
+}
+
+// 实时搜索（快速关键词匹配）
+function handleRealtimeSearch(query) {
+  console.log('实时搜索:', query);
+  
+  // 根据当前模式选择数据源
+  const results = currentSearchMode === 'bookmarks' 
+    ? localSearch(query) 
+    : localHistorySearch(query);
+  
+  // 只显示前 5 个结果，避免界面过于拥挤
+  const limitedResults = results.slice(0, 5);
+  
+  if (limitedResults.length > 0) {
+    displayResults(limitedResults, '实时搜索');
+  } else {
+    // 如果没有结果，清空显示
+    resultsDiv.innerHTML = '';
+  }
+}
+
+// 处理搜索
+async function handleSearch() {
+  console.log('handleSearch 被调用');
+  const query = searchInput.value.trim();
+  console.log('搜索查询:', query);
+  
+  // 清除实时搜索定时器
+  if (realtimeSearchTimer) {
+    clearTimeout(realtimeSearchTimer);
+    realtimeSearchTimer = null;
+  }
+  
+  if (!query) {
+    console.log('查询为空，跳过');
+    showError('请输入搜索内容');
+    return;
+  }
+  
+  // 先进行关键词匹配，如果结果足够好，直接返回，不进行 AI 搜索
+  console.log('🔍 先进行关键词匹配检查');
+  const keywordResults = currentSearchMode === 'bookmarks'
+    ? localSearch(query)
+    : localHistorySearch(query);
+  
+  // 判断标准：结果 >= 5 个且最高分 >= 20
+  if (keywordResults.length >= 5 && keywordResults[0]?.score >= 20) {
+    console.log(`✅ 关键词匹配结果足够好：找到 ${keywordResults.length} 个结果，最高分 ${keywordResults[0]?.score}，直接返回，不进行 AI 搜索`);
+    const method = currentSearchMode === 'bookmarks' ? '关键词匹配' : '关键词匹配';
+    displayResults(keywordResults, method);
+    return;
+  }
+  
+  console.log(`⚠️ 关键词匹配结果不够好：${keywordResults.length} 个结果，继续三层递进搜索`);
+  console.log('开始三层递进搜索');
+  showLoading();
+  hideError();
+  
+  try {
+    const results = currentSearchMode === 'bookmarks'
+      ? await layeredSearch(query)
+      : await layeredHistorySearch(query);
+    console.log('最终搜索结果:', results);
+    
+    hideLoading();
+    displayResults(results.results, results.method);
+  } catch (error) {
+    console.error('搜索失败:', error);
+    console.error('错误详情:', {
+      message: error.message,
+      status: error.status,
+      stack: error.stack
+    });
+    hideLoading();
+    
+    // 提取友好的错误信息
+    const errorMessage = extractErrorMessage(error);
+    console.log('提取的错误信息:', errorMessage);
+    
+    // 检查是否是 API 限流错误
+    const isRateLimit = error.message && (
+      error.message.includes('429') || 
+      error.message.includes('Too Many Requests') ||
+      error.message.includes('inference limit') ||
+      error.message.includes('rate limit')
+    );
+    
+    // 检查是否是账户余额错误
+    const isBalanceError = error.message && (
+      error.message.includes('overdue balance') ||
+      error.message.includes('403') ||
+      error.message.includes('余额')
+    );
+    
+    // 确保显示错误提示
+    if (isRateLimit) {
+      showError('API 调用次数已达上限，请稍后再试或使用自定义 API Key');
+    } else if (isBalanceError) {
+      showError('账户余额不足，请充值或使用自定义 API Key');
+    } else if (error.message === 'TIMEOUT') {
+      displayResults([], '');
+      showError('搜索超时，未找到相关书签');
+    } else {
+      displayResults([], '');
+      showError(errorMessage || '搜索失败，请稍后重试');
+    }
+    
+    // 确保错误提示显示
+    console.log('错误提示应该已显示');
+  }
+}
+
+// 三层递进搜索策略
+async function layeredSearch(query) {
+  // 第一层：关键词匹配（快速、免费）
+  console.log('🔍 第一层：关键词匹配');
+  const keywordResults = localSearch(query);
+  
+  // 判断标准：结果 >= 5 个且最高分 >= 20
+  if (keywordResults.length >= 5 && keywordResults[0]?.score >= 20) {
+    console.log(`✅ 关键词匹配成功：找到 ${keywordResults.length} 个结果，最高分 ${keywordResults[0]?.score}`);
+    return {
+      results: keywordResults,
+      method: '关键词匹配'
+    };
+  }
+  
+  console.log(`⚠️ 关键词匹配不够好：${keywordResults.length} 个结果，进入第二层`);
+  
+  // 第二层：向量搜索（中等速度、语义理解）
+  console.log('🔍 第二层：向量搜索（TF-IDF）');
+  const vectorResults = await vectorSearch(query);
+  
+  // 判断标准：结果 >= 3 个且最高相似度 >= 30（已转换为 0-100 分）
+  if (vectorResults.length >= 3 && vectorResults[0]?.score >= 30) {
+    console.log(`✅ 向量搜索成功：找到 ${vectorResults.length} 个结果，最高相似度 ${vectorResults[0]?.score}%`);
+    return {
+      results: vectorResults,
+      method: '向量搜索'
+    };
+  }
+  
+  console.log(`⚠️ 向量搜索不够好：${vectorResults.length} 个结果，进入第三层`);
+  
+  // 第三层：AI 搜索（深度理解、自然语言）
+  console.log('🔍 第三层：AI 语义搜索');
+  try {
+    const aiResults = await aiSearch(query);
+    console.log(`✅ AI 搜索完成：找到 ${aiResults.length} 个结果`);
+    return {
+      results: aiResults,
+      method: 'AI 语义搜索'
+    };
+  } catch (error) {
+    console.error('AI 搜索失败，回退到已有结果:', error);
+    
+    // 提取友好的错误信息
+    const errorMessage = extractErrorMessage(error);
+    
+    // AI 搜索失败时，回退到向量搜索或关键词搜索的结果
+    if (vectorResults.length > 0) {
+      console.log(`⚠️ 回退到向量搜索结果：${vectorResults.length} 个结果`);
+      // 显示警告但不阻止显示结果
+      showError(`AI 搜索失败：${errorMessage}，已回退到向量搜索结果`);
+      return {
+        results: vectorResults,
+        method: '向量搜索（AI 搜索失败）'
+      };
+    } else if (keywordResults.length > 0) {
+      console.log(`⚠️ 回退到关键词匹配结果：${keywordResults.length} 个结果`);
+      // 显示警告但不阻止显示结果
+      showError(`AI 搜索失败：${errorMessage}，已回退到关键词匹配结果`);
+      return {
+        results: keywordResults,
+        method: '关键词匹配（AI 搜索失败）'
+      };
+    } else {
+      // 如果前两层都没有结果，抛出错误
+      throw error;
+    }
+  }
+}
+
+// 提取友好的错误信息
+function extractErrorMessage(error) {
+  if (!error || !error.message) {
+    return '未知错误';
+  }
+  
+  const message = error.message;
+  const status = error.status;
+  
+  // 403 错误（账户余额、权限等）
+  if (status === 403 || message.includes('403') || message.includes('overdue balance') || message.includes('余额')) {
+    return '账户余额不足，请充值或使用自定义 API Key';
+  }
+  
+  // API 限流错误
+  if (status === 429 || message.includes('429') || message.includes('Too Many Requests') || 
+      message.includes('inference limit') || message.includes('rate limit')) {
+    return 'API 调用次数已达上限，请稍后再试或使用自定义 API Key';
+  }
+  
+  // 超时错误
+  if (message.includes('TIMEOUT') || message.includes('timeout')) {
+    return '请求超时，请稍后重试';
+  }
+  
+  // 网络错误
+  if (message.includes('Failed to fetch') || message.includes('NetworkError')) {
+    return '网络连接失败，请检查网络';
+  }
+  
+  // 其他错误，返回简化后的错误信息
+  // 移除 Request id 等技术细节
+  return message
+    .replace(/Request id: [^\s]+/g, '')
+    .replace(/Request id:[^\s]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim() || '搜索失败';
+}
+
+// ========== 历史记录搜索函数 ==========
+
+// 第一层：历史记录关键词匹配
+function localHistorySearch(query) {
+  const keywords = query.toLowerCase().split(/\s+/).filter(k => k.length > 0);
+  
+  const scored = historyItems.map(item => {
+    let score = 0;
+    const titleLower = (item.title || '').toLowerCase();
+    const urlLower = item.url.toLowerCase();
+    
+    keywords.forEach(keyword => {
+      // 标题匹配权重更高
+      if (titleLower.includes(keyword)) {
+        score += 10;
+      }
+      // URL 匹配权重较低
+      if (urlLower.includes(keyword)) {
+        score += 5;
+      }
+      // 完整匹配额外加分
+      if (titleLower === keyword) {
+        score += 5;
+      }
+    });
+    
+    // 访问次数加分
+    if (item.visitCount > 0) {
+      score += Math.min(item.visitCount / 10, 5);
+    }
+    
+    return { ...item, score };
+  });
+  
+  return scored
+    .filter(item => item.score > 0)
+    .sort((a, b) => {
+      // 先按分数排序，再按访问时间排序
+      if (b.score !== a.score) {
+        return b.score - a.score;
+      }
+      return (b.lastVisitTime || 0) - (a.lastVisitTime || 0);
+    })
+    .slice(0, 10)
+    .map(item => ({
+      title: item.title,
+      url: item.url,
+      score: Math.round(item.score),
+      reason: `关键词匹配: ${keywords.join(', ')}`,
+      visitCount: item.visitCount,
+      lastVisitTime: item.lastVisitTime
+    }));
+}
+
+// 第二层：历史记录向量搜索
+async function vectorHistorySearch(query) {
+  try {
+    const maxItems = 200;
+    const itemsToSearch = historyItems.length > maxItems 
+      ? historyItems.slice(0, maxItems) 
+      : historyItems;
+    
+    const queryTerms = tokenize(query);
+    const queryVector = computeTFIDF(queryTerms, itemsToSearch);
+    
+    const results = [];
+    
+    if (itemsToSearch.length < 100) {
+      itemsToSearch.forEach(item => {
+        const itemText = `${item.title} ${item.url}`;
+        const itemTerms = tokenize(itemText);
+        const itemVector = computeTFIDF(itemTerms, itemsToSearch);
+        const similarity = cosineSimilarity(queryVector, itemVector);
+        
+        if (similarity > 0) {
+          results.push({
+            title: item.title,
+            url: item.url,
+            score: similarity,
+            reason: `语义相似度: ${(similarity * 100).toFixed(1)}%`,
+            visitCount: item.visitCount,
+            lastVisitTime: item.lastVisitTime
+          });
+        }
+      });
+    } else {
+      const chunkSize = 30;
+      for (let i = 0; i < itemsToSearch.length; i += chunkSize) {
+        const chunk = itemsToSearch.slice(i, i + chunkSize);
+        
+        chunk.forEach(item => {
+          const itemText = `${item.title} ${item.url}`;
+          const itemTerms = tokenize(itemText);
+          const itemVector = computeTFIDF(itemTerms, itemsToSearch);
+          const similarity = cosineSimilarity(queryVector, itemVector);
+          
+          if (similarity > 0) {
+            results.push({
+              title: item.title,
+              url: item.url,
+              score: similarity,
+              reason: `语义相似度: ${(similarity * 100).toFixed(1)}%`,
+              visitCount: item.visitCount,
+              lastVisitTime: item.lastVisitTime
+            });
+          }
+        });
+        
+        if (i + chunkSize < itemsToSearch.length) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+    }
+    
+    return results
+      .sort((a, b) => {
+        if (b.score !== a.score) {
+          return b.score - a.score;
+        }
+        return (b.lastVisitTime || 0) - (a.lastVisitTime || 0);
+      })
+      .slice(0, 10)
+      .map(item => ({
+        ...item,
+        score: Math.round(item.score * 100)
+      }));
+  } catch (error) {
+    console.error('历史记录向量搜索失败:', error);
+    return [];
+  }
+}
+
+// 第三层：历史记录 AI 搜索
+async function aiHistorySearch(query) {
+  const prompt = `你是一个历史记录搜索助手。用户想要找到与以下描述相关的浏览器历史记录：
+
+用户查询：${query}
+
+以下是用户的浏览器历史记录列表（格式：标题 | URL | 访问次数）：
+${historyItems.slice(0, 500).map(h => `${h.title} | ${h.url} | 访问${h.visitCount}次`).join('\n')}
+
+请根据用户查询，返回最相关的 5-10 条历史记录。对于每条记录，请评估相关性分数（0-100）。
+
+请以 JSON 格式返回结果，格式如下：
+{
+  "results": [
+    {
+      "title": "页面标题",
+      "url": "页面URL",
+      "score": 85,
+      "reason": "为什么这条记录相关"
+    }
+  ]
+}`;
+
+  // 设置超时（20秒）
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(new Error('TIMEOUT'));
+    }, 20000);
+  });
+
+  try {
+    const apiUrl = 'https://api.siliconflow.cn/v1/chat/completions';
+    
+    console.log('调用 SiliconFlow API (历史记录):', { query, historyCount: historyItems.length });
+    
+    const fetchPromise = fetch(apiUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${getApiKey()}`
+      },
+      body: JSON.stringify({
+        model: 'Qwen/Qwen2.5-7B-Instruct',
+        messages: [
+          {
+            role: 'user',
+            content: prompt
+          }
+        ],
+        temperature: 0.7,
+        max_tokens: 2000
+      })
+    });
+    
+    const response = await Promise.race([
+      fetchPromise,
+      timeoutPromise
+    ]);
+    
+    clearTimeout(timeoutId);
+    
+    if (!response.ok) {
+      const errorText = await response.text();
+      let errorData;
+      try {
+        errorData = JSON.parse(errorText);
+      } catch {
+        errorData = { message: errorText };
+      }
+      
+      const errorMessage = errorData.error?.message || errorData.message || `API 请求失败: ${response.status}`;
+      const error = new Error(errorMessage);
+      error.status = response.status;
+      throw error;
+    }
+    
+    const data = await response.json();
+    const content = data.choices?.[0]?.message?.content || 
+                    data.result?.choices?.[0]?.message?.content || 
+                    data.content || '';
+    
+    if (!content) {
+      throw new Error('AI 返回内容为空');
+    }
+
+    const parsed = extractJsonFromAIContent(content);
+    const results = Array.isArray(parsed?.results)
+      ? parsed.results
+      : Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.data?.results)
+          ? parsed.data.results
+          : [];
+
+    if (!Array.isArray(results) || results.length === 0) {
+      console.warn('AI 返回结果为空或格式异常', { parsed });
+    }
+
+    return results;
+    
+  } catch (error) {
+    clearTimeout(timeoutId);
+    console.error('历史记录 AI 搜索失败:', error);
+    throw error;
+  }
+}
+
+// 历史记录三层递进搜索策略
+async function layeredHistorySearch(query) {
+  // 第一层：关键词匹配
+  console.log('🔍 第一层：历史记录关键词匹配');
+  const keywordResults = localHistorySearch(query);
+  
+  // 判断标准：结果 >= 5 个且最高分 >= 20
+  if (keywordResults.length >= 5 && keywordResults[0]?.score >= 20) {
+    console.log(`✅ 关键词匹配成功：找到 ${keywordResults.length} 个结果，最高分 ${keywordResults[0]?.score}`);
+    return {
+      results: keywordResults,
+      method: '关键词匹配'
+    };
+  }
+  
+  console.log(`⚠️ 关键词匹配不够好：${keywordResults.length} 个结果，进入第二层`);
+  
+  // 第二层：向量搜索
+  console.log('🔍 第二层：历史记录向量搜索（TF-IDF）');
+  const vectorResults = await vectorHistorySearch(query);
+  
+  // 判断标准：结果 >= 3 个且最高相似度 >= 30
+  if (vectorResults.length >= 3 && vectorResults[0]?.score >= 30) {
+    console.log(`✅ 向量搜索成功：找到 ${vectorResults.length} 个结果，最高相似度 ${vectorResults[0]?.score}%`);
+    return {
+      results: vectorResults,
+      method: '向量搜索'
+    };
+  }
+  
+  console.log(`⚠️ 向量搜索不够好：${vectorResults.length} 个结果，进入第三层`);
+  
+  // 第三层：AI 搜索
+  console.log('🔍 第三层：历史记录 AI 语义搜索');
+  try {
+    const aiResults = await aiHistorySearch(query);
+    console.log(`✅ AI 搜索完成：找到 ${aiResults.length} 个结果`);
+    return {
+      results: aiResults,
+      method: 'AI 语义搜索'
+    };
+  } catch (error) {
+    console.error('AI 搜索失败，回退到已有结果:', error);
+    
+    const errorMessage = extractErrorMessage(error);
+    
+    if (vectorResults.length > 0) {
+      console.log(`⚠️ 回退到向量搜索结果：${vectorResults.length} 个结果`);
+      showError(`AI 搜索失败：${errorMessage}，已回退到向量搜索结果`);
+      return {
+        results: vectorResults,
+        method: '向量搜索（AI 搜索失败）'
+      };
+    } else if (keywordResults.length > 0) {
+      console.log(`⚠️ 回退到关键词匹配结果：${keywordResults.length} 个结果`);
+      showError(`AI 搜索失败：${errorMessage}，已回退到关键词匹配结果`);
+      return {
+        results: keywordResults,
+        method: '关键词匹配（AI 搜索失败）'
+      };
+    } else {
+      throw error;
+    }
+  }
+}
+
+// ========== 书签搜索函数 ==========
+
+// 第一层：关键词匹配（快速、免费）
+function localSearch(query) {
+  const keywords = query.toLowerCase().split(/\s+/).filter(k => k.length > 0);
+  
+  const scored = bookmarks.map(bookmark => {
+    let score = 0;
+    const titleLower = bookmark.title.toLowerCase();
+    const urlLower = bookmark.url.toLowerCase();
+    const text = `${titleLower} ${urlLower}`;
+    
+    keywords.forEach(keyword => {
+      // 标题匹配权重更高
+      if (titleLower.includes(keyword)) {
+        score += 10;
+      }
+      // URL 匹配权重较低
+      if (urlLower.includes(keyword)) {
+        score += 5;
+      }
+      // 完整匹配额外加分
+      if (titleLower === keyword) {
+        score += 5;
+      }
+    });
+    
+    return { ...bookmark, score };
+  });
+  
+  return scored
+    .filter(item => item.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10)
+    .map(item => ({
+      title: item.title,
+      url: item.url,
+      score: item.score,
+      reason: `关键词匹配: ${keywords.join(', ')}`
+    }));
+}
+
+// 第二层：向量搜索（TF-IDF + 余弦相似度）
+async function vectorSearch(query) {
+  try {
+    // 优化：如果书签数量少，直接处理；如果多，限制数量并分块处理
+    const maxBookmarks = 200; // 减少到 200 个以提高速度
+    const bookmarksToSearch = bookmarks.length > maxBookmarks 
+      ? bookmarks.slice(0, maxBookmarks) 
+      : bookmarks;
+    
+    // 使用 TF-IDF 计算文本相似度
+    const queryTerms = tokenize(query);
+    const queryVector = computeTFIDF(queryTerms, bookmarksToSearch);
+    
+    const results = [];
+    
+    // 如果书签数量少（<100），直接处理；否则分块处理
+    if (bookmarksToSearch.length < 100) {
+      // 直接处理，速度快
+      bookmarksToSearch.forEach(bookmark => {
+        const bookmarkText = `${bookmark.title} ${bookmark.url}`;
+        const bookmarkTerms = tokenize(bookmarkText);
+        const bookmarkVector = computeTFIDF(bookmarkTerms, bookmarksToSearch);
+        const similarity = cosineSimilarity(queryVector, bookmarkVector);
+        
+        if (similarity > 0) {
+          results.push({
+            title: bookmark.title,
+            url: bookmark.url,
+            score: similarity,
+            reason: `语义相似度: ${(similarity * 100).toFixed(1)}%`
+          });
+        }
+      });
+    } else {
+      // 分块处理，避免阻塞 UI
+      const chunkSize = 30;
+      for (let i = 0; i < bookmarksToSearch.length; i += chunkSize) {
+        const chunk = bookmarksToSearch.slice(i, i + chunkSize);
+        
+        chunk.forEach(bookmark => {
+          const bookmarkText = `${bookmark.title} ${bookmark.url}`;
+          const bookmarkTerms = tokenize(bookmarkText);
+          const bookmarkVector = computeTFIDF(bookmarkTerms, bookmarksToSearch);
+          const similarity = cosineSimilarity(queryVector, bookmarkVector);
+          
+          if (similarity > 0) {
+            results.push({
+              title: bookmark.title,
+              url: bookmark.url,
+              score: similarity,
+              reason: `语义相似度: ${(similarity * 100).toFixed(1)}%`
+            });
+          }
+        });
+        
+        // 每处理一个 chunk 后让出控制权
+        if (i + chunkSize < bookmarksToSearch.length) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+    }
+    
+    return results
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 10)
+      .map(item => ({
+        ...item,
+        score: Math.round(item.score * 100) // 转换为 0-100 分
+      }));
+  } catch (error) {
+    console.error('向量搜索失败:', error);
+    return [];
+  }
+}
+
+// 提取并解析 AI 返回的 JSON 内容
+function extractJsonFromAIContent(content) {
+  if (!content || typeof content !== 'string') {
+    throw new Error('AI 返回内容为空');
+  }
+
+  const cleanedContent = content.replace(/\uFEFF/g, '').trim();
+  const candidates = [];
+
+  // ```json ``` 代码块
+  const jsonCodeBlocks = cleanedContent.matchAll(/```json\s*([\s\S]*?)```/gi);
+  for (const match of jsonCodeBlocks) {
+    const candidate = match[1]?.trim();
+    if (candidate) {
+      candidates.push(candidate);
+    }
+  }
+
+  // 普通 ``` ``` 代码块
+  const genericCodeBlocks = cleanedContent.matchAll(/```[\s\S]*?```/g);
+  for (const match of genericCodeBlocks) {
+    const inner = match[0]
+      .replace(/^```[a-zA-Z]*\s*/g, '')
+      .replace(/```$/g, '')
+      .trim();
+    if (inner.startsWith('{')) {
+      candidates.push(inner);
+    }
+  }
+
+  // 截取第一个 { 到最后一个 }
+  const firstBrace = cleanedContent.indexOf('{');
+  const lastBrace = cleanedContent.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(cleanedContent.slice(firstBrace, lastBrace + 1).trim());
+  }
+
+  const uniqueCandidates = [...new Set(candidates)];
+  const errors = [];
+
+  for (const candidate of uniqueCandidates) {
+    if (!candidate) {
+      continue;
+    }
+
+    try {
+      return JSON.parse(candidate);
+    } catch (directError) {
+      errors.push({
+        stage: 'direct',
+        error: directError.message,
+        snippet: candidate.slice(0, 120)
+      });
+
+      try {
+        const normalized = normalizeAIJson(candidate);
+        return JSON.parse(normalized);
+      } catch (normalizedError) {
+        errors.push({
+          stage: 'normalized',
+          error: normalizedError.message,
+          snippet: candidate.slice(0, 120)
+        });
+      }
+    }
+  }
+
+  console.warn('AI 响应 JSON 解析失败', {
+    content: cleanedContent,
+    errors
+  });
+  throw new Error('AI 返回格式错误，无法解析 JSON');
+}
+
+// 清洗 AI 返回的 JSON 字符串
+function normalizeAIJson(jsonString) {
+  return jsonString
+    // 替换中文引号
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+    // 去掉行内注释
+    .replace(/\/\/.*$/gm, '')
+    // 移除尾随逗号
+    .replace(/,(\s*[}\]])/g, '$1')
+    // 为未加引号的键补充引号
+    .replace(/([{\[,]\s*)([A-Za-z0-9_]+)\s*:/g, '$1"$2":')
+    // 将单引号包裹的值替换为双引号
+    .replace(/:\s*'([^']*)'/g, ': "$1"')
+    // 去除多余的换行
+    .replace(/\r\n/g, '\n')
+    .trim();
+}
+
+// 第三层：AI 搜索（深度理解、自然语言）
+async function aiSearch(query) {
+  // 构建提示词
+  const prompt = `你是一个书签搜索助手。用户想要找到与以下描述相关的网站：
+
+用户查询：${query}
+
+以下是用户的所有书签列表（格式：标题 | URL）：
+${bookmarks.map(b => `${b.title} | ${b.url}`).join('\n')}
+
+请根据用户查询，返回最相关的 5-10 个书签。对于每个书签，请评估相关性分数（0-100）。
+
+请以 JSON 格式返回结果，格式如下：
+{
+  "results": [
+    {
+      "title": "书签标题",
+      "url": "书签URL",
+      "score": 85,
+      "reason": "为什么这个书签相关"
+    }
+  ]
+}`;
+
+  // 设置超时（20秒，只针对 AI 搜索）
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(new Error('TIMEOUT'));
+    }, 20000); // 20秒超时
+  });
+
+  try {
+    const apiUrl = 'https://api.siliconflow.cn/v1/chat/completions';
+    
+    console.log('调用 SiliconFlow API:', { query, bookmarkCount: bookmarks.length });
+    
+    const fetchPromise = fetch(apiUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${getApiKey()}`
+      },
+      body: JSON.stringify({
+        model: 'Qwen/Qwen2.5-7B-Instruct',
+        messages: [
+          {
+            role: 'user',
+            content: prompt
+          }
+        ],
+        temperature: 0.7,
+        max_tokens: 2000
+      })
+    });
+    
+    // 使用 Promise.race 实现超时
+    const response = await Promise.race([
+      fetchPromise,
+      timeoutPromise
+    ]);
+    
+    // 清除超时定时器
+    clearTimeout(timeoutId);
+    
+    if (!response.ok) {
+      const errorText = await response.text();
+      let errorData;
+      try {
+        errorData = JSON.parse(errorText);
+      } catch {
+        errorData = { message: errorText };
+      }
+      
+      // 构建详细的错误信息，包含状态码
+      const errorMessage = errorData.error?.message || errorData.message || `API 请求失败: ${response.status}`;
+      const error = new Error(errorMessage);
+      error.status = response.status; // 保存状态码
+      throw error;
+    }
+    
+    const data = await response.json();
+    const content = data.choices?.[0]?.message?.content || 
+                    data.result?.choices?.[0]?.message?.content || 
+                    data.content || '';
+    
+    if (!content) {
+      throw new Error('AI 返回内容为空');
+    }
+    
+    // 解析 JSON 响应
+    const parsed = extractJsonFromAIContent(content);
+    const results = Array.isArray(parsed?.results)
+      ? parsed.results
+      : Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.data?.results)
+          ? parsed.data.results
+          : [];
+
+    if (!Array.isArray(results) || results.length === 0) {
+      console.warn('AI 返回结果为空或格式异常', { parsed });
+    }
+
+    return results;
+    
+  } catch (error) {
+    // 清除超时定时器
+    clearTimeout(timeoutId);
+    
+    console.error('AI 搜索失败:', error);
+    throw error; // 向上抛出错误，让调用者处理
+  }
+}
+
+// ========== 向量搜索辅助函数 ==========
+
+// 分词（简单版本：按空格和标点分割）
+function tokenize(text) {
+  return text
+    .toLowerCase()
+    .replace(/[^\w\s\u4e00-\u9fa5]/g, ' ') // 保留中文、英文、数字
+    .split(/\s+/)
+    .filter(term => term.length > 0);
+}
+
+// 计算 TF-IDF 向量
+function computeTFIDF(terms, documents) {
+  const termFreq = {};
+  const docFreq = {};
+  const totalDocs = documents.length;
+  
+  // 统计词频和文档频率
+  terms.forEach(term => {
+    termFreq[term] = (termFreq[term] || 0) + 1;
+  });
+  
+  documents.forEach(doc => {
+    // 支持书签和历史记录两种数据结构
+    const docText = doc.title && doc.url 
+      ? `${doc.title} ${doc.url}`.toLowerCase()
+      : (doc.title || doc.url || '').toLowerCase();
+    const docTerms = new Set(tokenize(docText));
+    terms.forEach(term => {
+      if (docTerms.has(term)) {
+        docFreq[term] = (docFreq[term] || 0) + 1;
+      }
+    });
+  });
+  
+  // 计算 TF-IDF
+  const vector = {};
+  const totalTerms = terms.length;
+  
+  Object.keys(termFreq).forEach(term => {
+    const tf = termFreq[term] / totalTerms;
+    const df = docFreq[term] || 0;
+    const idf = df > 0 ? Math.log(totalDocs / df) : 0;
+    vector[term] = tf * idf;
+  });
+  
+  return vector;
+}
+
+// 计算余弦相似度
+function cosineSimilarity(vecA, vecB) {
+  const terms = new Set([...Object.keys(vecA), ...Object.keys(vecB)]);
+  
+  let dotProduct = 0;
+  let normA = 0;
+  let normB = 0;
+  
+  terms.forEach(term => {
+    const a = vecA[term] || 0;
+    const b = vecB[term] || 0;
+    dotProduct += a * b;
+    normA += a * a;
+    normB += b * b;
+  });
+  
+  if (normA === 0 || normB === 0) {
+    return 0;
+  }
+  
+  return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+// 显示结果
+function displayResults(results, method = '') {
+  console.log('displayResults 被调用:', { resultsCount: results.length, method });
+  
+  // 注意：不在这里隐藏错误，让错误提示保持显示
+  
+  if (!results || results.length === 0) {
+    const emptyText = currentSearchMode === 'bookmarks' 
+      ? '没有找到相关的书签' 
+      : '没有找到相关的历史记录';
+    resultsDiv.innerHTML = `
+      <div class="empty-state">
+        <p>${emptyText}</p>
+      </div>
+    `;
+    return;
+  }
+  
+  // 显示搜索方式标签
+  const methodBadge = method ? `<div class="search-method-badge">${method}</div>` : '';
+  
+  resultsDiv.innerHTML = methodBadge + results.map(result => {
+    console.log('处理结果项:', result);
+    
+    // 书签模式：显示摘要和使用频率
+    if (currentSearchMode === 'bookmarks') {
+      const summary = bookmarkSummaries[result.url] || null;
+      const usageInfo = getBookmarkUsageInfo(result.url);
+      
+      let usageBadge = '';
+      if (usageInfo.isZombie) {
+        usageBadge = '<span class="usage-badge usage-zombie" title="僵尸书签（90天未访问）">僵尸</span>';
+      } else if (usageInfo.frequency === 'high') {
+        usageBadge = `<span class="usage-badge usage-high" title="${usageInfo.lastAccessText}">常用</span>`;
+      } else if (usageInfo.frequency === 'medium') {
+        usageBadge = `<span class="usage-badge usage-medium" title="${usageInfo.lastAccessText}">偶尔</span>`;
+      } else {
+        usageBadge = `<span class="usage-badge usage-low" title="${usageInfo.lastAccessText}">很少</span>`;
+      }
+      
+      return `
+      <div class="bookmark-item" data-url="${result.url}">
+        <div class="bookmark-info">
+          <div class="bookmark-header">
+            <div class="bookmark-title">${escapeHtml(result.title)}</div>
+            ${usageBadge}
+          </div>
+          <div class="bookmark-url">${escapeHtml(result.url)}</div>
+          ${summary ? `<div class="bookmark-summary">${escapeHtml(summary)}</div>` : ''}
+          ${result.reason ? `<div class="bookmark-reason">${escapeHtml(result.reason)}</div>` : ''}
+        </div>
+        ${result.score !== undefined ? `<div class="bookmark-score">${result.score}%</div>` : ''}
+      </div>
+    `;
+    } else {
+      // 历史记录模式：显示访问时间和访问次数
+      const lastVisitTime = result.lastVisitTime || 0;
+      const visitCount = result.visitCount || 0;
+      
+      let timeText = '';
+      if (lastVisitTime > 0) {
+        const now = Date.now();
+        const diff = now - lastVisitTime;
+        const days = Math.floor(diff / (24 * 60 * 60 * 1000));
+        const hours = Math.floor(diff / (60 * 60 * 1000));
+        const minutes = Math.floor(diff / (60 * 1000));
+        
+        if (days > 0) {
+          timeText = `${days}天前`;
+        } else if (hours > 0) {
+          timeText = `${hours}小时前`;
+        } else if (minutes > 0) {
+          timeText = `${minutes}分钟前`;
+        } else {
+          timeText = '刚刚';
+        }
+      }
+      
+      return `
+      <div class="bookmark-item" data-url="${result.url}">
+        <div class="bookmark-info">
+          <div class="bookmark-header">
+            <div class="bookmark-title">${escapeHtml(result.title)}</div>
+            ${timeText ? `<span class="history-time-badge">${timeText}</span>` : ''}
+          </div>
+          <div class="bookmark-url">${escapeHtml(result.url)}</div>
+          ${visitCount > 0 ? `<div class="bookmark-reason">访问 ${visitCount} 次</div>` : ''}
+          ${result.reason ? `<div class="bookmark-reason">${escapeHtml(result.reason)}</div>` : ''}
+        </div>
+        ${result.score !== undefined ? `<div class="bookmark-score">${result.score}%</div>` : ''}
+      </div>
+    `;
+    }
+  }).join('');
+  
+  // 异步生成摘要（仅书签模式）
+  if (currentSearchMode === 'bookmarks') {
+    generateSummariesForResults(results);
+  }
+  
+  // 添加点击事件
+  document.querySelectorAll('.bookmark-item').forEach(item => {
+    item.addEventListener('click', () => {
+      const url = item.dataset.url;
+      
+      // 记录书签访问（仅书签模式）
+      if (currentSearchMode === 'bookmarks') {
+        recordBookmarkAccess(url);
+      }
+      
+      chrome.tabs.create({ url });
+      window.close();
+    });
+  });
+  
+  console.log('结果已显示到页面');
+}
+
+// 转义 HTML
+function escapeHtml(text) {
+  const div = document.createElement('div');
+  div.textContent = text;
+  return div.innerHTML;
+}
+
+// 显示/隐藏加载状态
+function showLoading() {
+  loadingDiv.classList.remove('hidden');
+  resultsDiv.innerHTML = '';
+}
+
+function hideLoading() {
+  loadingDiv.classList.add('hidden');
+}
+
+// 显示/隐藏错误
+function showError(message) {
+  console.log('显示错误:', message);
+  if (!errorDiv) {
+    console.error('errorDiv 未找到');
+    return;
+  }
+  errorDiv.textContent = message;
+  errorDiv.classList.add('show');
+  console.log('错误已显示，errorDiv:', errorDiv);
+}
+
+function hideError() {
+  if (errorDiv) {
+    errorDiv.classList.remove('show');
+  }
+}
+
+// 初始化
+init();
+
+
